@@ -108,6 +108,28 @@ agent first calls one of its tools, i.e. when you ask for something from it.
 It keeps a refresh token in your user config folder (`hush/gateways/`). It uses
 the system's certificates, so TLS-inspecting proxies trusted by the device work.
 
+### Models through the gateway
+
+Agents that call models through a Hush gateway authenticate with a short-lived
+token from your gateway sign-in:
+
+```bash
+hush gateway login https://<gateway>/mcp   # once, in the browser
+hush gateway token https://<gateway>/mcp   # prints a token; never opens the browser
+```
+
+For Claude Code, in `~/.claude/settings.json` (or managed settings):
+
+```json
+{
+  "apiKeyHelper": "hush gateway token https://<gateway>/mcp",
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://<gateway>/<provider>",
+    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "240000"
+  }
+}
+```
+
 ## Shell completion
 
 Homebrew installs it. Otherwise, e.g. for bash:

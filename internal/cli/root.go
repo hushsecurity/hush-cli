@@ -93,6 +93,33 @@ agent's MCP config:
 		Args: cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error { return gateway.Proxy(args[0]) },
 	})
+	gw.AddCommand(&cobra.Command{
+		Use:   "login <gateway-url>",
+		Short: "Sign in to a gateway in the browser",
+		Long: `Sign in to a gateway in the browser. hush gateway token and hush gateway
+proxy then use the sign-in until it lapses.`,
+		Example: "  hush gateway login https://<gateway>/mcp",
+		Args:    cobra.ExactArgs(1),
+		RunE:    func(_ *cobra.Command, args []string) error { return gateway.Login(args[0]) },
+	})
+	gw.AddCommand(&cobra.Command{
+		Use:   "token <gateway-url>",
+		Short: "Print a short-lived access token for a gateway",
+		Long: `Print a short-lived access token for a gateway, for agents that call models
+through it with a command for their credential. It never opens the browser:
+sign in first with hush gateway login. For example, in Claude Code's settings:
+
+  "apiKeyHelper": "hush gateway token https://<gateway>/mcp"`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			tok, err := gateway.Token(args[0])
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), tok)
+			return err
+		},
+	})
 
 	var name string
 	install := &cobra.Command{
