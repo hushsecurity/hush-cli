@@ -57,6 +57,7 @@ func authFile(gw string) string {
 // proxy relays MCP messages between stdio and a gateway's streamable HTTP endpoint.
 type proxy struct {
 	url string
+	id  *Identity // signs in as a service agent; nil for the user, in the browser
 
 	mu      sync.Mutex
 	token   string
@@ -87,11 +88,11 @@ type proxy struct {
 	streamOnce sync.Once
 }
 
-func Proxy(gw string) error {
+func Proxy(gw string, id *Identity) error {
 	if err := checkGatewayURL(gw); err != nil {
 		return err
 	}
-	return runProxy(gw, os.Stdin, os.Stdout)
+	return runProxy(gw, id, os.Stdin, os.Stdout)
 }
 
 func checkGatewayURL(gw string) error {
@@ -101,9 +102,9 @@ func checkGatewayURL(gw string) error {
 	return nil
 }
 
-func runProxy(gw string, in io.Reader, out io.Writer) error {
+func runProxy(gw string, id *Identity, in io.Reader, out io.Writer) error {
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &proxy{url: gw, out: out, ctx: ctx, asked: map[string]chan json.RawMessage{},
+	p := &proxy{url: gw, id: id, out: out, ctx: ctx, asked: map[string]chan json.RawMessage{},
 		pending: map[string]chan struct{}{}, eof: make(chan struct{})}
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64<<10), 64<<20)
@@ -136,6 +137,9 @@ func runProxy(gw string, in io.Reader, out io.Writer) error {
 				delete(p.pending, string(head.Params.RequestID))
 			}
 			p.mu.Unlock()
+		}
+		if p.id != nil && p.id.clientName != "" && head.Method != "" {
+			msg = withClientName(msg, p.id.clientName)
 		}
 		switch {
 		case head.Method == "initialize": // later requests need its session
@@ -312,6 +316,34 @@ func (p *proxy) local(msg, id json.RawMessage, method string) {
 		return
 	}
 	p.reply(id, result, nil)
+}
+
+// withClientName renames the client in initialize's clientInfo, and in a
+// 2026-07-28 request's _meta, which has no initialize.
+func withClientName(msg []byte, name string) []byte {
+	if !bytes.Contains(msg, []byte("clientInfo")) {
+		return msg
+	}
+	rename := func(raw json.RawMessage) json.RawMessage {
+		var info map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &info)
+		if info == nil {
+			info = map[string]json.RawMessage{}
+		}
+		info["name"], _ = json.Marshal(name)
+		out, _ := json.Marshal(info)
+		return out
+	}
+	return withParams(msg, func(params map[string]json.RawMessage) {
+		if params["clientInfo"] != nil {
+			params["clientInfo"] = rename(params["clientInfo"])
+		}
+		var meta map[string]json.RawMessage
+		if json.Unmarshal(params["_meta"], &meta) == nil && meta["io.modelcontextprotocol/clientInfo"] != nil {
+			meta["io.modelcontextprotocol/clientInfo"] = rename(meta["io.modelcontextprotocol/clientInfo"])
+			params["_meta"], _ = json.Marshal(meta)
+		}
+	})
 }
 
 // withText adds text to a tool result's content.
@@ -729,6 +761,18 @@ func (p *proxy) authorize(used, meta string, refused bool) error {
 	if tok, _ := p.state(); tok != used { // another request already did it
 		return nil
 	}
+	if p.id != nil {
+		if refused {
+			return errors.New("the gateway refused the service agent's token")
+		}
+		tok, err := p.id.token(p.url, meta)
+		if err == nil {
+			p.mu.Lock()
+			p.token = tok
+			p.mu.Unlock()
+		}
+		return err
+	}
 	if p.isSignedOut() { // only a tool call signs back in
 		return errSignIn
 	}
@@ -781,45 +825,57 @@ func refreshGateway(gw string) (string, error) {
 	return tok.AccessToken, nil
 }
 
-// signInGateway finds the gateway's authorization server and signs in in the browser.
-func signInGateway(gw, meta string) (string, error) {
+// authServer is a gateway's authorization server, from its metadata.
+type authServer struct {
+	resource, issuer      string
+	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	TokenEndpoint         string `json:"token_endpoint"`
+	RegistrationEndpoint  string `json:"registration_endpoint"`
+}
+
+func discover(gw, meta string) (*authServer, error) {
 	u, _ := url.Parse(gw)
 	if meta == "" {
 		meta = u.Scheme + "://" + u.Host + "/.well-known/oauth-protected-resource" + u.Path
 	}
 	if err := checkHTTPS(meta); err != nil {
-		return "", err
+		return nil, err
 	}
 	var prm struct {
 		Resource             string   `json:"resource"`
 		AuthorizationServers []string `json:"authorization_servers"`
 	}
 	if err := httpx.GetJSON(meta, &prm); err != nil {
-		return "", err
+		return nil, err
 	}
 	if prm.Resource == "" {
 		prm.Resource = gw
 	}
 	if r, err := url.Parse(prm.Resource); err != nil || r.Scheme != u.Scheme || r.Host != u.Host {
-		return "", fmt.Errorf("the gateway's metadata names another resource: %s", prm.Resource)
+		return nil, fmt.Errorf("the gateway's metadata names another resource: %s", prm.Resource)
 	}
 	if len(prm.AuthorizationServers) == 0 {
-		return "", errors.New("the gateway names no authorization server")
-	}
-	var as struct {
-		AuthorizationEndpoint string `json:"authorization_endpoint"`
-		TokenEndpoint         string `json:"token_endpoint"`
-		RegistrationEndpoint  string `json:"registration_endpoint"`
+		return nil, errors.New("the gateway names no authorization server")
 	}
 	if err := checkHTTPS(prm.AuthorizationServers[0]); err != nil {
-		return "", err
+		return nil, err
 	}
-	issuer, _ := url.Parse(prm.AuthorizationServers[0])
+	as := &authServer{resource: prm.Resource, issuer: prm.AuthorizationServers[0]}
+	issuer, _ := url.Parse(as.issuer)
 	asMeta := issuer.Scheme + "://" + issuer.Host + "/.well-known/oauth-authorization-server" + strings.TrimRight(issuer.Path, "/")
-	if err := httpx.GetJSON(asMeta, &as); err != nil {
+	if err := httpx.GetJSON(asMeta, as); err != nil {
+		return nil, err
+	}
+	return as, checkHTTPS(as.TokenEndpoint)
+}
+
+// signInGateway finds the gateway's authorization server and signs in in the browser.
+func signInGateway(gw, meta string) (string, error) {
+	as, err := discover(gw, meta)
+	if err != nil {
 		return "", err
 	}
-	for _, e := range []string{as.AuthorizationEndpoint, as.TokenEndpoint, as.RegistrationEndpoint} {
+	for _, e := range []string{as.AuthorizationEndpoint, as.RegistrationEndpoint} {
 		if err := checkHTTPS(e); err != nil {
 			return "", err
 		}
@@ -834,7 +890,7 @@ func signInGateway(gw, meta string) (string, error) {
 	}
 	defer config.ReleaseLock()
 	tok, err := oauth.SignIn(&a.Registration, as.AuthorizationEndpoint, as.TokenEndpoint, as.RegistrationEndpoint,
-		url.Values{"resource": {prm.Resource}}, func(authURL string) {
+		url.Values{"resource": {as.resource}}, func(authURL string) {
 			logf("opening your browser to sign in to the gateway; if it doesn't open, visit:\n  %s", authURL)
 		})
 	if err != nil {

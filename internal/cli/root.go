@@ -2,6 +2,8 @@
 package cli
 
 import (
+	"strings"
+
 	"fmt"
 	"maps"
 	"os"
@@ -80,7 +82,8 @@ func rootCmd() *cobra.Command {
 
 func gatewayCmd() *cobra.Command {
 	gw := &cobra.Command{Use: "gateway", Aliases: []string{"gw"}, Short: "Connect your agents to a Hush gateway"}
-	gw.AddCommand(&cobra.Command{
+	var identity, assertionCmd string
+	proxy := &cobra.Command{
 		Use:   "proxy <gateway-url>",
 		Short: "Serve a gateway over stdio, for agents that run local MCP servers",
 		Long: `Serve a gateway over stdio, for agents that run local MCP servers.
@@ -89,10 +92,33 @@ The connection is made from this device. Until you sign in to the gateway, the
 first tool the agent calls opens your browser to sign in. Example, in an
 agent's MCP config:
 
-  "hush": {"command": "hush", "args": ["gateway", "proxy", "https://<gateway>/mcp"]}`,
+  "hush": {"command": "hush", "args": ["gateway", "proxy", "https://<gateway>/mcp"]}
+
+With --identity or --assertion-command, it signs in as a service agent instead,
+with the workload's own token: no browser, no saved sign-in. The command prints
+the token; {audience}, {gateway} and {deployment_id} in it are filled in, and
+also set as HUSH_AUDIENCE, HUSH_GATEWAY and HUSH_DEPLOYMENT_ID.`,
+		Example: `  hush gateway proxy https://<gateway>/mcp --identity devin
+  hush gateway proxy https://<gateway>/mcp --assertion-command 'cat /var/run/secrets/tokens/hush'`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error { return gateway.Proxy(args[0]) },
-	})
+		RunE: func(_ *cobra.Command, args []string) error {
+			var id *gateway.Identity
+			switch {
+			case identity != "":
+				var err error
+				if id, err = gateway.NamedIdentity(identity); err != nil {
+					return err
+				}
+			case assertionCmd != "":
+				id = gateway.CommandIdentity(assertionCmd)
+			}
+			return gateway.Proxy(args[0], id)
+		},
+	}
+	proxy.Flags().StringVar(&identity, "identity", "", "sign in with the workload's identity: "+strings.Join(gateway.IdentityNames(), ", "))
+	proxy.Flags().StringVar(&assertionCmd, "assertion-command", "", "sign in with the token this command prints")
+	proxy.MarkFlagsMutuallyExclusive("identity", "assertion-command")
+	gw.AddCommand(proxy)
 
 	var name string
 	install := &cobra.Command{
