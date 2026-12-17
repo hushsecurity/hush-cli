@@ -42,6 +42,8 @@ type fakeGateway struct {
 	answers       chan json.RawMessage // the client's answers to our requests
 	refuseModern  int                  // status for 2026-07-28 requests, like an older gateway; 0 takes them
 	discoverFails int                  // 503s before server/discover answers
+	assertion     string               // the workload token the jwt-bearer grant takes
+	clientName    string               // from the last initialize
 }
 
 func newFakeGateway(t *testing.T) *fakeGateway {
@@ -83,6 +85,10 @@ func newFakeGateway(t *testing.T) *fakeGateway {
 			http.Redirect(w, r, q.Get("redirect_uri")+"?"+url.Values{"code": {"code"}, "state": {q.Get("state")}}.Encode(), http.StatusFound)
 		case "/token":
 			_ = r.ParseForm()
+			if r.Form.Get("grant_type") == "urn:ietf:params:oauth:grant-type:jwt-bearer" && r.Form.Get("assertion") != g.assertion {
+				http.Error(w, "invalid assertion", http.StatusBadRequest)
+				return
+			}
 			if r.Form.Get("grant_type") == "refresh_token" && (g.rt == "" || r.Form.Get("refresh_token") != g.rt) {
 				http.Error(w, "refresh token was already used", http.StatusBadRequest)
 				return
@@ -170,8 +176,10 @@ func (g *fakeGateway) serveMCP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return
 		}
+		var p struct{ ClientInfo struct{ Name string } }
+		_ = json.Unmarshal(msg.Params, &p)
 		g.sessions++
-		g.session = fmt.Sprintf("s%d", g.sessions)
+		g.session, g.clientName = fmt.Sprintf("s%d", g.sessions), p.ClientInfo.Name
 		w.Header().Set("Mcp-Session-Id", g.session)
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, "{\n \"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\"}}", msg.ID)
@@ -349,7 +357,7 @@ const sessionOut = `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06
 func TestGatewayProxy(t *testing.T) {
 	g := newFakeGateway(t)
 	var out strings.Builder
-	if err := runProxy(g.url, strings.NewReader(session), &out); err != nil {
+	if err := runProxy(g.url, nil, strings.NewReader(session), &out); err != nil {
 		t.Fatal(err)
 	}
 	if out.String() != sessionOut {
@@ -362,7 +370,7 @@ func TestGatewayProxy(t *testing.T) {
 
 	// The next run refreshes the saved sign-in instead of opening the browser.
 	out.Reset()
-	if err := runProxy(g.url, strings.NewReader(session), &out); err != nil {
+	if err := runProxy(g.url, nil, strings.NewReader(session), &out); err != nil {
 		t.Fatal(err)
 	}
 	if out.String() != sessionOut || g.signIns != 1 {
@@ -374,7 +382,7 @@ func TestGatewayProxyReportsFailures(t *testing.T) {
 	g := newFakeGateway(t)
 	var out strings.Builder
 	in := `{"jsonrpc":"2.0","id":8,"method":"tools/list"}` + "\n"
-	if err := runProxy(g.url, strings.NewReader(in), &out); err != nil {
+	if err := runProxy(g.url, nil, strings.NewReader(in), &out); err != nil {
 		t.Fatal(err)
 	}
 	// Without a session the gateway refuses it; the agent gets an error, not silence.
@@ -388,7 +396,7 @@ func TestGatewayProxyRenewsExpiredSession(t *testing.T) {
 	g.expire = true
 	var out strings.Builder
 	in := session + `{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n"
-	if err := runProxy(g.url, strings.NewReader(in), &out); err != nil {
+	if err := runProxy(g.url, nil, strings.NewReader(in), &out); err != nil {
 		t.Fatal(err)
 	}
 	// The two tools/list calls run concurrently; whichever comes second renews the session.
@@ -431,7 +439,7 @@ func TestGatewayProxyRelaysStream(t *testing.T) {
 		}
 		_ = feed.Close()
 	}()
-	if err := runProxy(g.url, in, out); err != nil {
+	if err := runProxy(g.url, nil, in, out); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.buf.String(), `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`) {
@@ -443,7 +451,7 @@ func TestGatewayProxyReportsEarlyEnd(t *testing.T) {
 	g := newFakeGateway(t)
 	g.cut = true
 	var out strings.Builder
-	if err := runProxy(g.url, strings.NewReader(session), &out); err != nil {
+	if err := runProxy(g.url, nil, strings.NewReader(session), &out); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), `{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"the gateway ended the reply early"}}`) {
@@ -458,7 +466,7 @@ func TestGatewayProxyChecksResource(t *testing.T) {
 	g.signOut(t)
 	g.resource = "https://elsewhere.example/mcp"
 	var out strings.Builder
-	if err := runProxy(g.url, strings.NewReader(session+toolCall), &out); err != nil {
+	if err := runProxy(g.url, nil, strings.NewReader(session+toolCall), &out); err != nil {
 		t.Fatal(err)
 	}
 	if g.signIns != 0 || !strings.Contains(out.String(), "names another resource") {
@@ -491,7 +499,7 @@ func launchAgent(t *testing.T, gw string) *agent {
 	outR, outW := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- runProxy(gw, inR, outW)
+		done <- runProxy(gw, nil, inR, outW)
 		_ = outW.Close()
 	}()
 	return newAgent(t, inW, outR, done)
@@ -517,7 +525,7 @@ func TestHelperProxy(t *testing.T) {
 		t.Skip("runs as a proxy process for startProcess")
 	}
 	oauth.OpenBrowser = followRedirect
-	if err := runProxy(gw, os.Stdin, os.Stdout); err != nil {
+	if err := runProxy(gw, nil, os.Stdin, os.Stdout); err != nil {
 		os.Exit(1)
 	}
 	os.Exit(0)
@@ -1057,7 +1065,7 @@ func TestGatewayProxyRefusesNonHTTPS(t *testing.T) {
 	opened := false
 	oauth.OpenBrowser = func(string) error { opened = true; return nil }
 	var out strings.Builder
-	if err := runProxy(g.url, strings.NewReader(session+toolCall), &out); err != nil {
+	if err := runProxy(g.url, nil, strings.NewReader(session+toolCall), &out); err != nil {
 		t.Fatal(err)
 	}
 	if opened || !strings.Contains(out.String(), "isn't https") {
@@ -1079,7 +1087,7 @@ func TestGatewayProxyRequestIsNotReply(t *testing.T) {
 
 func TestForgetAll(t *testing.T) {
 	g := newFakeGateway(t)
-	if err := runProxy(g.url, strings.NewReader(session), io.Discard); err != nil {
+	if err := runProxy(g.url, nil, strings.NewReader(session), io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if err := ForgetAll(); err != nil {
